@@ -775,6 +775,30 @@ def _create_unified_descriptor_repository(sdfg: SDFG, stree: tn.ScheduleTreeRoot
                     merged[target] = CodeBlock(merged[target].as_string + "\n" + block.as_string, block.language)
 
 
+def _collect_zero_initialized(sdfg: SDFG, stree: tn.ScheduleTreeRoot) -> None:
+    """
+    Populates ``stree.zero_initialized`` with the containers that are zeroed when allocated.
+
+    ``AccessNode.setzero`` has no representation in the schedule tree (access nodes are folded into the memlets of
+    their neighboring edges), so without this the SDFG -> tree -> SDFG roundtrip would silently drop the
+    zero-initialization: ``from_schedule_tree`` would rebuild the containers without zeroing them where it
+    allocates them, and transients that are read before being written would observe uninitialized memory instead
+    of zeros. Only transients are collected: code generation never allocates non-transient containers or views,
+    so ``setzero`` on their access nodes is a no-op that must not be carried over.
+
+    :param sdfg: The prepared SDFG (after ``_prepare_sdfg_for_conversion``), whose container naming is final.
+    :param stree: The tree root being built; its ``zero_initialized`` set is populated in-place.
+    """
+    for nsdfg in sdfg.all_sdfgs_recursive():
+        for state in nsdfg.states():
+            for node in state.nodes():
+                if not isinstance(node, nd.AccessNode) or not node.setzero:
+                    continue
+                desc = nsdfg.arrays.get(node.data)
+                if desc is not None and desc.transient and not isinstance(desc, data.View):
+                    stree.zero_initialized.add(node.data)
+
+
 def as_schedule_tree(sdfg: SDFG, *, in_place: bool = False, toplevel: bool = True) -> tn.ScheduleTreeRoot:
     """
     Converts an SDFG into a schedule tree. The schedule tree is a tree of nodes that represent the execution order of
@@ -800,6 +824,7 @@ def as_schedule_tree(sdfg: SDFG, *, in_place: bool = False, toplevel: bool = Tru
     if toplevel:
         result = tn.ScheduleTreeRoot(name=sdfg.name, children=[])
         _create_unified_descriptor_repository(sdfg, result)
+        _collect_zero_initialized(sdfg, result)
         result.add_children(_block_schedule_tree(sdfg))
     else:
         result = tn.ScheduleTreeScope(children=_block_schedule_tree(sdfg))

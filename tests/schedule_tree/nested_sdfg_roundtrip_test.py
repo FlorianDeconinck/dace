@@ -41,7 +41,6 @@ from unittest import mock
 import numpy as np
 
 import dace
-from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import tree_to_sdfg
 
 N = 4
@@ -68,6 +67,7 @@ def _make_inner() -> dace.SDFG:
     inner.add_array("s", [1], dace.float64, transient=True)  # lifetime=Scope (default)
     st = inner.add_state("compute")
     ax = st.add_access("x")
+    ax.setzero = True  # No-op: x is a non-transient connector, never allocated; must not be collected either
     ay = st.add_access("y")
     as_read = st.add_access("s")
     as_write = st.add_access("s")
@@ -121,6 +121,7 @@ def _make_sdfg() -> dace.SDFG:
     # Sequential schedule: the scenarios below rely on the program order of iterations for deterministic results
     me, mx = st.add_map("map", {"i": f"0:{N}"}, schedule=dace.ScheduleType.Sequential)
     x_node = st.add_access("X")
+    x_node.setzero = True  # No-op: X is non-transient and never allocated; must not be collected either
     w_node = st.add_access("w")
     y_node = st.add_access("Y")
     sums_node = st.add_access("sums")
@@ -176,15 +177,9 @@ def _run(sdfg: dace.SDFG) -> dict[str, np.ndarray]:
 
 
 def _roundtrip(sdfg: dace.SDFG) -> dace.SDFG:
-    """Converts the SDFG to a schedule tree and back."""
-    stree = sdfg.as_schedule_tree()
-    # AccessNode.setzero does not survive the SDFG -> schedule tree conversion, so re-declare the zero-initialized
-    # containers in the tree domain (the channel the transient_reuse pass uses). The backward conversion then zeroes
-    # them where it allocates them, like the original SDFG does at its setzero access nodes.
-    stree.zero_initialized.update(
-        node.data for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.AccessNode) and node.setzero
-    )
-    return stree.as_sdfg(validate=False, simplify=False)
+    """Converts the SDFG to a schedule tree and back. Zero-initialization (``setzero``) is carried over by the
+    conversion itself; ``test_as_schedule_tree_preserves_zero_initialized`` checks that directly."""
+    return sdfg.as_schedule_tree().as_sdfg(validate=False, simplify=False)
 
 
 def _make_overbroad_find(real_find: Callable) -> Callable:
@@ -224,6 +219,18 @@ def _assert_outputs_equal(
 ) -> None:
     for name in names:
         np.testing.assert_array_equal(actual[name], expected[name], err_msg=f"Output {name!r} differs")
+
+
+def test_as_schedule_tree_preserves_zero_initialized() -> None:
+    """The SDFG -> schedule tree conversion must carry zero-initialization over to the tree's ``zero_initialized``
+    set, so that the backward conversion zeroes the containers where it allocates them again.
+
+    ``s`` (inside the nested SDFG) and ``acc`` (top level) have ``setzero`` access nodes and are transient, so they
+    must be collected. ``w`` has no ``setzero`` node, and ``X`` and the nested connector ``x`` are non-transient
+    (code generation never allocates them, so their ``setzero`` nodes are no-ops), so none of those may be collected.
+    """
+    stree = _make_sdfg().as_schedule_tree()
+    assert stree.zero_initialized == {"s", "acc"}
 
 
 def test_scope_lifetime_transient_stays_internal() -> None:
@@ -294,5 +301,6 @@ def test_non_scope_lifetime_transient_stays_shared() -> None:
 
 
 if __name__ == "__main__":
+    test_as_schedule_tree_preserves_zero_initialized()
     test_scope_lifetime_transient_stays_internal()
     test_non_scope_lifetime_transient_stays_shared()
